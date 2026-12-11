@@ -87,18 +87,40 @@ class _BibleParserDesktopScreenState extends State<BibleParserDesktopScreen> {
       );
 
       if (pickerResult != null && pickerResult.files.single.path != null) {
+        final selectedPath = pickerResult.files.single.path!;
+        final fileName = path.basename(selectedPath);
+        final lowerName = fileName.toLowerCase();
+        BibleFormat? detectedFormat;
+        if (lowerName.contains('.osis.')) {
+          detectedFormat = BibleFormat.osis;
+        } else if (lowerName.contains('.usfx.')) {
+          detectedFormat = BibleFormat.usfx;
+        } else if (lowerName.contains('.zefania.')) {
+          detectedFormat = BibleFormat.zefania;
+        } else {
+          try {
+            final raf = await File(selectedPath).open();
+            try {
+              final bytes = await raf.read(2048);
+              final sample = String.fromCharCodes(bytes).toLowerCase();
+              if (sample.contains('<usfx')) {
+                detectedFormat = BibleFormat.usfx;
+              } else if (sample.contains('<osis')) {
+                detectedFormat = BibleFormat.osis;
+              } else if (sample.contains('<xmlbible')) {
+                detectedFormat = BibleFormat.zefania;
+              }
+            } finally {
+              await raf.close();
+            }
+          } catch (_) {}
+        }
+
         setState(() {
-          xmlFilePath = pickerResult.files.single.path!;
-          // Auto-detect format from filename
-          final fileName = path.basename(xmlFilePath!);
-          if (fileName.contains('.osis.')) {
-            currentFormat = BibleFormat.osis;
-          } else if (fileName.contains('.usfx.')) {
-            currentFormat = BibleFormat.usfx;
-          } else if (fileName.contains('.zefania.')) {
-            currentFormat = BibleFormat.zefania;
-          } else {
-            currentFormat = BibleFormat.osis; // Default
+          xmlFilePath = selectedPath;
+          // Auto-detect format from filename or XML header, keeping current selection if unknown
+          if (detectedFormat != null) {
+            currentFormat = detectedFormat;
           }
           result = 'Selected file: $fileName';
         });
@@ -364,7 +386,34 @@ class _BibleParserDesktopScreenState extends State<BibleParserDesktopScreen> {
                     icon: const Icon(Icons.file_open),
                     label: const Text('Choose XML File'),
                   ),
-                  const SizedBox(width: 20),
+                  const SizedBox(width: 16),
+                  SizedBox(
+                    width: 160,
+                    child: DropdownButtonFormField<BibleFormat>(
+                      key: ValueKey(currentFormat),
+                      decoration: const InputDecoration(
+                        labelText: 'Format',
+                        border: OutlineInputBorder(),
+                        contentPadding:
+                            EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                      ),
+                      initialValue: currentFormat,
+                      items: BibleFormat.values.map((format) {
+                        return DropdownMenuItem<BibleFormat>(
+                          value: format,
+                          child: Text(format.name.toUpperCase()),
+                        );
+                      }).toList(),
+                      onChanged: (BibleFormat? value) {
+                        if (value != null) {
+                          setState(() {
+                            currentFormat = value;
+                          });
+                        }
+                      },
+                    ),
+                  ),
+                  const SizedBox(width: 16),
                   if (xmlFilePath != null)
                     Expanded(
                       child: Text(
