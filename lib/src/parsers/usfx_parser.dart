@@ -81,6 +81,12 @@ class UsfxParser extends BaseParser {
     'REV': 'Revelation',
   };
 
+  static final _leadingWhitespace = RegExp(r'^\s+');
+  static final _whitespaceRun = RegExp(r'\s+');
+  static final _spaceBeforePunct = RegExp(r'''\s+([.,;:!?)\]]|”|’|»|›)''');
+  static final _spaceAfterOpen = RegExp(r'([(\[“‘«‹„‚])\s+');
+  static final _multiSpace = RegExp(r' {2,}');
+
   /// Creates a new USFX parser.
   UsfxParser(super.source);
 
@@ -97,7 +103,7 @@ class UsfxParser extends BaseParser {
     // Current parsing state
     Book? currentBook;
     Chapter? currentChapter;
-    Verse? currentVerse;
+    int? currentVerseNum;
     // True when we are inside a <x> tag. These tags are used for
     // cross-references. We skip them for now.
     bool insideXTag = false;
@@ -117,9 +123,11 @@ class UsfxParser extends BaseParser {
     // Segment tracking for red-letter support
     List<TextSegment> currentSegments = [];
     StringBuffer currentSegmentText = StringBuffer();
+    StringBuffer currentVerseText = StringBuffer();
     Map<String, String>? currentAttributes;
-    bool hasQuoteTags =
-        false; // Track if we've seen any <wj> tags in this verse
+    // True if the verse contains inline markup (<wj>, <add>, <f>) that
+    // produced segments or footnotes.
+    bool hasInlineMarkup = false;
 
     // Parse XML using events for memory efficiency
     try {
@@ -201,41 +209,38 @@ class UsfxParser extends BaseParser {
             // Reset segment and footnote tracking for new verse
             currentSegments = [];
             currentSegmentText = StringBuffer();
+            currentVerseText = StringBuffer();
             currentAttributes = null;
-            hasQuoteTags = false;
+            hasInlineMarkup = false;
             currentFootnotes = [];
             footnoteCounter = 0;
 
             // Verse text will be collected in the character events
             // This is just setting up the verse
-            currentVerse = Verse(
-              num: verseNum,
-              chapterNum: currentChapter.num,
-              text: '',
-              bookId: currentBook.id,
-            );
+            currentVerseNum = verseNum;
           }
           // Closing verses. Some versions use <ve/> instead of </v>
           else if (event.isSelfClosing &&
               event.name == 've' &&
               currentBook != null &&
               currentChapter != null &&
-              currentVerse != null) {
+              currentVerseNum != null) {
             // Save any remaining segment text
-            if (hasQuoteTags && currentSegmentText.isNotEmpty) {
-              currentSegments.add(TextSegment(
-                text: currentSegmentText.toString().trim(),
-                attributes: currentAttributes,
-              ));
+            if (hasInlineMarkup) {
+              _flushSegment(
+                currentSegmentText,
+                currentSegments,
+                currentAttributes,
+              );
             }
 
             // Create final verse with segments and footnotes if any were collected
             final finalVerse = Verse(
-              num: currentVerse.num,
-              chapterNum: currentVerse.chapterNum,
-              text: currentVerse.text,
-              bookId: currentVerse.bookId,
-              segments: hasQuoteTags && currentSegments.isNotEmpty
+              num: currentVerseNum,
+              chapterNum: currentChapter.num,
+              text: _normalizeVerseText(currentVerseText.toString()),
+              bookId: currentBook.id,
+              segments: hasInlineMarkup && currentSegments.isNotEmpty
                   ? currentSegments
                   : null,
               footnotes: currentFootnotes.isNotEmpty
@@ -244,29 +249,27 @@ class UsfxParser extends BaseParser {
             );
 
             currentChapter.addVerse(finalVerse);
-            currentVerse = null;
+            currentVerseNum = null;
             currentSegments = [];
             currentFootnotes = [];
             footnoteCounter = 0;
-            hasQuoteTags = false;
+            hasInlineMarkup = false;
           } else if (event.name == 'f' &&
               currentBook != null &&
-              currentVerse != null) {
+              currentVerseNum != null) {
             // Start of footnote - save current segment, insert marker segment
             footnoteCounter++;
             currentFootnoteId = 'f$footnoteCounter';
             currentFootnoteText = StringBuffer();
             insideFTag = true;
-            hasQuoteTags = true;
+            hasInlineMarkup = true;
 
             // Save any text before this footnote as a segment
-            if (currentSegmentText.isNotEmpty) {
-              currentSegments.add(TextSegment(
-                text: currentSegmentText.toString().trim(),
-                attributes: currentAttributes,
-              ));
-              currentSegmentText = StringBuffer();
-            }
+            _flushSegment(
+              currentSegmentText,
+              currentSegments,
+              currentAttributes,
+            );
 
             // Insert a zero-width footnote marker segment
             currentSegments.add(TextSegment(
@@ -275,31 +278,27 @@ class UsfxParser extends BaseParser {
             ));
           } else if (event.name == 'x' &&
               currentBook != null &&
-              currentVerse != null) {
+              currentVerseNum != null) {
             // We are inside a cross-reference tag.
             insideXTag = true;
-          } else if (event.name == 'wj' && currentVerse != null) {
+          } else if (event.name == 'wj' && currentVerseNum != null) {
             // Words of Jesus tag - save current segment and start new one
-            if (currentSegmentText.isNotEmpty) {
-              currentSegments.add(TextSegment(
-                text: currentSegmentText.toString().trim(),
-                attributes: currentAttributes,
-              ));
-              currentSegmentText = StringBuffer();
-            }
-            hasQuoteTags = true;
+            _flushSegment(
+              currentSegmentText,
+              currentSegments,
+              currentAttributes,
+            );
+            hasInlineMarkup = true;
             currentAttributes = {'speaker': 'Jesus'};
-          } else if (event.name == 'add' && currentVerse != null) {
+          } else if (event.name == 'add' && currentVerseNum != null) {
             // Added text tag - save current segment and start new one
-            hasQuoteTags = true;
+            hasInlineMarkup = true;
 
-            if (currentSegmentText.isNotEmpty) {
-              currentSegments.add(TextSegment(
-                text: currentSegmentText.toString().trim(),
-                attributes: currentAttributes,
-              ));
-              currentSegmentText = StringBuffer();
-            }
+            _flushSegment(
+              currentSegmentText,
+              currentSegments,
+              currentAttributes,
+            );
 
             // Add 'transChange' attribute to mark as added text
             Map<String, String> attrs = currentAttributes != null
@@ -326,30 +325,31 @@ class UsfxParser extends BaseParser {
           } else if (event.name == 'v' &&
               currentBook != null &&
               currentChapter != null &&
-              currentVerse != null) {
+              currentVerseNum != null) {
             // Save any remaining segment text
-            if (hasQuoteTags && currentSegmentText.isNotEmpty) {
-              currentSegments.add(TextSegment(
-                text: currentSegmentText.toString().trim(),
-                attributes: currentAttributes,
-              ));
+            if (hasInlineMarkup) {
+              _flushSegment(
+                currentSegmentText,
+                currentSegments,
+                currentAttributes,
+              );
             }
 
             // Create final verse with segments if any were collected
             final finalVerse = Verse(
-              num: currentVerse.num,
-              chapterNum: currentVerse.chapterNum,
-              text: currentVerse.text,
-              bookId: currentVerse.bookId,
-              segments: hasQuoteTags && currentSegments.isNotEmpty
+              num: currentVerseNum,
+              chapterNum: currentChapter.num,
+              text: _normalizeVerseText(currentVerseText.toString()),
+              bookId: currentBook.id,
+              segments: hasInlineMarkup && currentSegments.isNotEmpty
                   ? currentSegments
                   : null,
             );
 
             currentChapter.addVerse(finalVerse);
-            currentVerse = null;
+            currentVerseNum = null;
             currentSegments = [];
-            hasQuoteTags = false;
+            hasInlineMarkup = false;
           } else if (event.name == 'f') {
             // End of footnote - save collected footnote content
             if (currentFootnoteId != null && currentFootnoteText.isNotEmpty) {
@@ -376,25 +376,21 @@ class UsfxParser extends BaseParser {
           } else if (event.name == 'x') {
             // End of cross-reference tag
             insideXTag = false;
-          } else if (event.name == 'wj' && currentVerse != null) {
+          } else if (event.name == 'wj' && currentVerseNum != null) {
             // End of Words of Jesus tag - save current segment
-            if (currentSegmentText.isNotEmpty) {
-              currentSegments.add(TextSegment(
-                text: currentSegmentText.toString().trim(),
-                attributes: currentAttributes,
-              ));
-              currentSegmentText = StringBuffer();
-            }
+            _flushSegment(
+              currentSegmentText,
+              currentSegments,
+              currentAttributes,
+            );
             currentAttributes = null;
-          } else if (event.name == 'add' && currentVerse != null) {
+          } else if (event.name == 'add' && currentVerseNum != null) {
             // End of added text tag - save current segment and reset transChange attribute
-            if (currentSegmentText.isNotEmpty) {
-              currentSegments.add(TextSegment(
-                text: currentSegmentText.toString().trim(),
-                attributes: currentAttributes,
-              ));
-              currentSegmentText = StringBuffer();
-            }
+            _flushSegment(
+              currentSegmentText,
+              currentSegments,
+              currentAttributes,
+            );
             // Remove transChange attribute but keep other attributes (like speaker)
             if (currentAttributes?.containsKey('transChange') ?? false) {
               final attrs = Map<String, String>.from(currentAttributes ?? {});
@@ -410,7 +406,7 @@ class UsfxParser extends BaseParser {
             if (currentTocText.isNotEmpty) currentTocText.write(' ');
             currentTocText.write(t);
           }
-        } else if (event is XmlTextEvent && currentVerse != null) {
+        } else if (event is XmlTextEvent && currentVerseNum != null) {
           if (insideFTag) {
             final t = event.value.trim();
             if (t.isNotEmpty) {
@@ -422,34 +418,11 @@ class UsfxParser extends BaseParser {
           } else if (insideXTag) {
             continue;
           } else {
-            final trimmedText = event.value.trim();
-            if (trimmedText.isNotEmpty) {
-              // Add to segment text
-              if (currentSegmentText.isNotEmpty) {
-                currentSegmentText.write(' ');
-              }
-              currentSegmentText.write(trimmedText);
-
-              // Also build full verse text
-              String newText;
-              if (currentVerse.text.isEmpty) {
-                newText = trimmedText;
-              } else if (trimmedText.startsWith(RegExp(r'[.,;:!?)]'))) {
-                newText = '${currentVerse.text}$trimmedText';
-              } else {
-                newText = '${currentVerse.text} $trimmedText';
-              }
-              // Remove any space before punctuation
-              newText = newText.replaceAll(RegExp(r'\s+([.,;:!?])'), r'\1');
-              // Remove any space after an opening parenthesis
-              newText = newText.replaceAll(RegExp(r'\(\s+'), '(');
-              currentVerse = Verse(
-                num: currentVerse.num,
-                chapterNum: currentVerse.chapterNum,
-                text: newText,
-                bookId: currentVerse.bookId,
-              );
-            }
+            _appendRawVerseText(
+              event.value,
+              currentVerseText,
+              currentSegmentText,
+            );
           }
         }
       }
@@ -465,7 +438,7 @@ class UsfxParser extends BaseParser {
     // Current parsing state
     String? currentBookId;
     int? currentChapterNum;
-    Verse? currentVerse;
+    int? currentVerseNum;
     bool insideXTag = false;
 
     // Footnote tracking
@@ -478,8 +451,9 @@ class UsfxParser extends BaseParser {
     // Segment tracking for red-letter support
     List<TextSegment> currentSegments = [];
     StringBuffer currentSegmentText = StringBuffer();
+    StringBuffer currentVerseText = StringBuffer();
     Map<String, String>? currentAttributes;
-    bool hasQuoteTags = false;
+    bool hasInlineMarkup = false;
 
     try {
       final events = await parseEvents(content).toList();
@@ -520,35 +494,32 @@ class UsfxParser extends BaseParser {
             // Reset segment and footnote tracking for new verse
             currentSegments = [];
             currentSegmentText = StringBuffer();
+            currentVerseText = StringBuffer();
             currentAttributes = null;
-            hasQuoteTags = false;
+            hasInlineMarkup = false;
             currentFootnotes = [];
             footnoteCounter = 0;
 
-            currentVerse = Verse(
-              num: verseNum,
-              chapterNum: currentChapterNum,
-              text: '',
-              bookId: currentBookId,
-            );
+            currentVerseNum = verseNum;
           } else if (event.isSelfClosing &&
               event.name == 've' &&
-              currentVerse != null) {
+              currentVerseNum != null) {
             // Save any remaining segment text
-            if (hasQuoteTags && currentSegmentText.isNotEmpty) {
-              currentSegments.add(TextSegment(
-                text: currentSegmentText.toString().trim(),
-                attributes: currentAttributes,
-              ));
+            if (hasInlineMarkup) {
+              _flushSegment(
+                currentSegmentText,
+                currentSegments,
+                currentAttributes,
+              );
             }
 
             // Create final verse with segments and footnotes
             final finalVerse = Verse(
-              num: currentVerse.num,
-              chapterNum: currentVerse.chapterNum,
-              text: currentVerse.text,
-              bookId: currentVerse.bookId,
-              segments: hasQuoteTags && currentSegments.isNotEmpty
+              num: currentVerseNum,
+              chapterNum: currentChapterNum!,
+              text: _normalizeVerseText(currentVerseText.toString()),
+              bookId: currentBookId!,
+              segments: hasInlineMarkup && currentSegments.isNotEmpty
                   ? currentSegments
                   : null,
               footnotes: currentFootnotes.isNotEmpty
@@ -557,55 +528,49 @@ class UsfxParser extends BaseParser {
             );
 
             yield finalVerse;
-            currentVerse = null;
+            currentVerseNum = null;
             currentSegments = [];
             currentFootnotes = [];
             footnoteCounter = 0;
-            hasQuoteTags = false;
-          } else if (event.name == 'f' && currentVerse != null) {
+            hasInlineMarkup = false;
+          } else if (event.name == 'f' && currentVerseNum != null) {
             // Start of footnote - save current segment, insert marker segment
             footnoteCounter++;
             currentFootnoteId = 'f$footnoteCounter';
             currentFootnoteText = StringBuffer();
             insideFTag = true;
-            hasQuoteTags = true;
+            hasInlineMarkup = true;
 
-            if (currentSegmentText.isNotEmpty) {
-              currentSegments.add(TextSegment(
-                text: currentSegmentText.toString().trim(),
-                attributes: currentAttributes,
-              ));
-              currentSegmentText = StringBuffer();
-            }
+            _flushSegment(
+              currentSegmentText,
+              currentSegments,
+              currentAttributes,
+            );
 
             currentSegments.add(TextSegment(
               text: '',
               attributes: {'footnote': currentFootnoteId},
             ));
-          } else if (event.name == 'x' && currentVerse != null) {
+          } else if (event.name == 'x' && currentVerseNum != null) {
             insideXTag = true;
-          } else if (event.name == 'wj' && currentVerse != null) {
+          } else if (event.name == 'wj' && currentVerseNum != null) {
             // Words of Jesus tag
-            if (currentSegmentText.isNotEmpty) {
-              currentSegments.add(TextSegment(
-                text: currentSegmentText.toString().trim(),
-                attributes: currentAttributes,
-              ));
-              currentSegmentText = StringBuffer();
-            }
-            hasQuoteTags = true;
+            _flushSegment(
+              currentSegmentText,
+              currentSegments,
+              currentAttributes,
+            );
+            hasInlineMarkup = true;
             currentAttributes = {'speaker': 'Jesus'};
-          } else if (event.name == 'add' && currentVerse != null) {
+          } else if (event.name == 'add' && currentVerseNum != null) {
             // Added text tag
-            hasQuoteTags = true;
+            hasInlineMarkup = true;
 
-            if (currentSegmentText.isNotEmpty) {
-              currentSegments.add(TextSegment(
-                text: currentSegmentText.toString().trim(),
-                attributes: currentAttributes,
-              ));
-              currentSegmentText = StringBuffer();
-            }
+            _flushSegment(
+              currentSegmentText,
+              currentSegments,
+              currentAttributes,
+            );
 
             // Add 'transChange' attribute to mark as added text
             Map<String, String> attrs = currentAttributes != null
@@ -615,22 +580,23 @@ class UsfxParser extends BaseParser {
             currentAttributes = attrs.isNotEmpty ? attrs : null;
           }
         } else if (event is XmlEndElementEvent) {
-          if (event.name == 'v' && currentVerse != null) {
+          if (event.name == 'v' && currentVerseNum != null) {
             // Save any remaining segment text
-            if (hasQuoteTags && currentSegmentText.isNotEmpty) {
-              currentSegments.add(TextSegment(
-                text: currentSegmentText.toString().trim(),
-                attributes: currentAttributes,
-              ));
+            if (hasInlineMarkup) {
+              _flushSegment(
+                currentSegmentText,
+                currentSegments,
+                currentAttributes,
+              );
             }
 
             // Create final verse with segments and footnotes
             final finalVerse = Verse(
-              num: currentVerse.num,
-              chapterNum: currentVerse.chapterNum,
-              text: currentVerse.text,
-              bookId: currentVerse.bookId,
-              segments: hasQuoteTags && currentSegments.isNotEmpty
+              num: currentVerseNum,
+              chapterNum: currentChapterNum!,
+              text: _normalizeVerseText(currentVerseText.toString()),
+              bookId: currentBookId!,
+              segments: hasInlineMarkup && currentSegments.isNotEmpty
                   ? currentSegments
                   : null,
               footnotes: currentFootnotes.isNotEmpty
@@ -639,11 +605,11 @@ class UsfxParser extends BaseParser {
             );
 
             yield finalVerse;
-            currentVerse = null;
+            currentVerseNum = null;
             currentSegments = [];
             currentFootnotes = [];
             footnoteCounter = 0;
-            hasQuoteTags = false;
+            hasInlineMarkup = false;
           } else if (event.name == 'f') {
             if (currentFootnoteId != null && currentFootnoteText.isNotEmpty) {
               final index = currentFootnotes.length + 1;
@@ -657,25 +623,21 @@ class UsfxParser extends BaseParser {
             currentFootnoteId = null;
           } else if (event.name == 'x') {
             insideXTag = false;
-          } else if (event.name == 'wj' && currentVerse != null) {
+          } else if (event.name == 'wj' && currentVerseNum != null) {
             // End of Words of Jesus tag
-            if (currentSegmentText.isNotEmpty) {
-              currentSegments.add(TextSegment(
-                text: currentSegmentText.toString().trim(),
-                attributes: currentAttributes,
-              ));
-              currentSegmentText = StringBuffer();
-            }
+            _flushSegment(
+              currentSegmentText,
+              currentSegments,
+              currentAttributes,
+            );
             currentAttributes = null;
-          } else if (event.name == 'add' && currentVerse != null) {
+          } else if (event.name == 'add' && currentVerseNum != null) {
             // End of added text tag - save current segment and reset transChange attribute
-            if (currentSegmentText.isNotEmpty) {
-              currentSegments.add(TextSegment(
-                text: currentSegmentText.toString().trim(),
-                attributes: currentAttributes,
-              ));
-              currentSegmentText = StringBuffer();
-            }
+            _flushSegment(
+              currentSegmentText,
+              currentSegments,
+              currentAttributes,
+            );
             // Remove transChange attribute but keep other attributes (like speaker)
             if (currentAttributes?.containsKey('transChange') ?? false) {
               final attrs = Map<String, String>.from(currentAttributes ?? {});
@@ -683,7 +645,7 @@ class UsfxParser extends BaseParser {
               currentAttributes = attrs.isNotEmpty ? attrs : null;
             }
           }
-        } else if (event is XmlTextEvent && currentVerse != null) {
+        } else if (event is XmlTextEvent && currentVerseNum != null) {
           if (insideFTag) {
             final t = event.value.trim();
             if (t.isNotEmpty) {
@@ -695,34 +657,11 @@ class UsfxParser extends BaseParser {
           } else if (insideXTag) {
             continue;
           } else {
-            final trimmedText = event.value.trim();
-            if (trimmedText.isNotEmpty) {
-              // Add to segment text
-              if (currentSegmentText.isNotEmpty) {
-                currentSegmentText.write(' ');
-              }
-              currentSegmentText.write(trimmedText);
-
-              // Also build full verse text
-              String newText;
-              if (currentVerse.text.isEmpty) {
-                newText = trimmedText;
-              } else if (trimmedText.startsWith(RegExp(r'[.,;:!?)]'))) {
-                newText = '${currentVerse.text}$trimmedText';
-              } else {
-                newText = '${currentVerse.text} $trimmedText';
-              }
-              // Remove any space before punctuation
-              newText = newText.replaceAll(RegExp(r'\s+([.,;:!?])'), r'\1');
-              // Remove any space after an opening parenthesis
-              newText = newText.replaceAll(RegExp(r'\(\s+'), '(');
-              currentVerse = Verse(
-                num: currentVerse.num,
-                chapterNum: currentVerse.chapterNum,
-                text: newText,
-                bookId: currentVerse.bookId,
-              );
-            }
+            _appendRawVerseText(
+              event.value,
+              currentVerseText,
+              currentSegmentText,
+            );
           }
         }
       }
@@ -736,6 +675,58 @@ class UsfxParser extends BaseParser {
     const markers = ['¹', '²', '³', '⁴', '⁵', '⁶', '⁷', '⁸', '⁹'];
     if (index <= markers.length) return markers[index - 1];
     return '[$index]';
+  }
+
+  /// Appends a text event's raw value to both the verse text buffer and the
+  /// current segment buffer, preserving whitespace from the XML so words
+  /// wrapped in inline tags (e.g. <w>, <add>, <wj>) join punctuation correctly.
+  static void _appendRawVerseText(
+    String rawText,
+    StringBuffer verseText,
+    StringBuffer segmentText,
+  ) {
+    if (rawText.isEmpty) return;
+
+    var text = rawText;
+    if (verseText.isEmpty && segmentText.isEmpty) {
+      // Remove leading whitespace at the very start of a verse
+      text = text.replaceAll(_leadingWhitespace, '');
+      if (text.isEmpty) return;
+    }
+
+    // Collapse all whitespace (including newlines) to a single space
+    text = text.replaceAll(_whitespaceRun, ' ');
+
+    segmentText.write(text);
+    verseText.write(text);
+  }
+
+  /// Flushes the accumulated segment text into [segments] and clears the
+  /// buffer. Whitespace-only content is discarded.
+  static void _flushSegment(
+    StringBuffer buffer,
+    List<TextSegment> segments,
+    Map<String, String>? attributes,
+  ) {
+    final text = _normalizeVerseText(buffer.toString());
+    buffer.clear();
+    if (text.isNotEmpty) {
+      segments.add(TextSegment(text: text, attributes: attributes));
+    }
+  }
+
+  /// Normalizes collected segment/verse text: trims edges and fixes spacing
+  /// around quotes and punctuation introduced by inline word-level tags.
+  static String _normalizeVerseText(String text) {
+    if (text.isEmpty) return text;
+    var result = text.trim();
+    // Remove space before punctuation/close quotes
+    result = result.replaceAll(_spaceBeforePunct, r'$1');
+    // Remove space after opening quotes/parens
+    result = result.replaceAll(_spaceAfterOpen, r'$1');
+    // Collapse multiple spaces that remain
+    result = result.replaceAll(_multiSpace, ' ');
+    return result;
   }
 
   /// Gets the book number based on its ID.

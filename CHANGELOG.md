@@ -1,3 +1,21 @@
+## 0.5.1 - USFX Whitespace Fix
+
+### 🐛 Bug Fixes
+* **Spurious spaces around punctuation in USFX files with word-level tags**
+  * USFX files that wrap individual words in `<w>` tags (e.g. BSB, KJV-2006) previously produced text like `“ day ,”` — a space was inserted around every tag boundary
+  * Verse and segment text is now collected raw and normalized: no space after opening quotes/parens, none before punctuation/closing quotes
+  * Whitespace-only segments are no longer emitted at `<wj>`, `<add>`, and `<f>` boundaries
+  * Curly quotes (`“”‘’`), guillemets (`«»‹›`), and low quotes (`„‚`) handled; straight quotes left untouched to avoid corrupting ambiguous open/close cases
+* **Internal cleanup**
+  * Replaced repeated normalization calls with a single `_flushSegment` helper
+  * Precompiled regular expressions used in the text-event hot path
+
+### Testing
+* Added 6 automated tests in `usfx_whitespace_test.dart`
+* All 93 tests passing
+
+---
+
 ## 0.5.0 - Book Title Levels
 
 ### 🆕 New Features
